@@ -436,15 +436,15 @@ impl PfCtl {
     /// Returns total number of removed states upon success, otherwise
     /// ErrorKind::AnchorDoesNotExist if anchor does not exist.
     pub fn clear_states(&mut self, anchor_name: &str, kind: AnchorKind) -> Result<u32> {
-        let pfsync_states = self.get_states_inner()?;
+        let pfsync_states = self.get_states()?;
         if !pfsync_states.is_empty() {
             self.with_anchor_rule(anchor_name, kind, |anchor_rule| {
                 pfsync_states
                     .iter()
-                    .filter(|pfsync_state| pfsync_state.anchor == anchor_rule.nr)
+                    .filter(|pfsync_state| pfsync_state.as_raw().anchor == anchor_rule.nr)
                     .map(|pfsync_state| {
                         let mut pfioc_state_kill = ffi::pfvar::pfioc_state_kill::new_zeroed();
-                        setup_pfioc_state_kill(pfsync_state, &mut pfioc_state_kill);
+                        setup_pfioc_state_kill(pfsync_state, &mut pfioc_state_kill)?;
                         ioctl_guard!(ffi::pf_kill_states(self.fd(), &mut pfioc_state_kill))?;
                         // psk_af holds the number of killed states
                         Ok(pfioc_state_kill.psk_af as u32)
@@ -486,7 +486,7 @@ impl PfCtl {
     /// All current states can be obtained via [get_states].
     pub fn kill_state(&mut self, state: &State) -> Result<()> {
         let mut pfioc_state_kill = ffi::pfvar::pfioc_state_kill::new_zeroed();
-        setup_pfioc_state_kill(state.as_raw(), &mut pfioc_state_kill);
+        setup_pfioc_state_kill(state, &mut pfioc_state_kill)?;
         ioctl_guard!(ffi::pf_kill_states(self.fd(), &mut pfioc_state_kill))?;
         Ok(())
     }
@@ -635,15 +635,44 @@ fn setup_pfioc_states(
 
 /// Setup pfioc_state_kill from pfsync_state
 fn setup_pfioc_state_kill(
-    pfsync_state: &ffi::pfvar::pfsync_state,
+    state: &State,
     pfioc_state_kill: &mut ffi::pfvar::pfioc_state_kill,
-) {
+) -> Result<()> {
+    let pfsync_state = state.as_raw();
     pfioc_state_kill.psk_af = pfsync_state.af_lan;
     pfioc_state_kill.psk_proto = pfsync_state.proto;
     pfioc_state_kill.psk_proto_variant = pfsync_state.proto_variant;
     pfioc_state_kill.psk_ifname = pfsync_state.ifname;
-    pfioc_state_kill.psk_src.addr.v.a.addr = pfsync_state.lan.addr;
-    pfioc_state_kill.psk_dst.addr.v.a.addr = pfsync_state.ext_lan.addr;
+
+    // The kernel matches psk_src against lan for outbound states and against ext_lan for inbound ones.
+    let local = (pfsync_state.lan.addr, state.local_address()?.port());
+    let remote = (pfsync_state.ext_lan.addr, state.remote_address()?.port());
+    let ((src_addr, src_port), (dst_addr, dst_port)) = match state.direction()? {
+        Direction::In => (remote, local),
+        _ => (local, remote),
+    };
+    pfioc_state_kill.psk_src.addr.v.a.addr = src_addr;
+    pfioc_state_kill.psk_dst.addr.v.a.addr = dst_addr;
+
+    // A zero mask matches every address.
+    let full_mask = ffi::pfvar::pf_addr {
+        pfa: ffi::pfvar::pf_addr__bindgen_ty_1 { _addr8: [0xff; 16] },
+    };
+    pfioc_state_kill.psk_src.addr.v.a.mask = full_mask;
+    pfioc_state_kill.psk_dst.addr.v.a.mask = full_mask;
+
+    // Without a port operator any port matches; other protocols keep a call id or SPI in that slot.
+    if state.proto().is_ok() {
+        pfioc_state_kill.psk_src.xport.range = ffi::pfvar::pf_port_range {
+            port: [src_port.to_be(), 0],
+            op: ffi::pfvar::PF_OP_EQ as u8,
+        };
+        pfioc_state_kill.psk_dst.xport.range = ffi::pfvar::pf_port_range {
+            port: [dst_port.to_be(), 0],
+            op: ffi::pfvar::PF_OP_EQ as u8,
+        };
+    }
+    Ok(())
 }
 
 #[cfg(test)]
