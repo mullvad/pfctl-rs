@@ -211,3 +211,70 @@ test!(kill_ipv6_state {
         assert!(!states.contains(expected_state), "state should be removed");
     }
 });
+
+static OTHER_ANCHOR_NAME: &str = "pfctl-rs.integration.testing.states.other";
+
+test!(clear_states_keeps_states_of_other_anchors {
+    let mut pf = pfctl::PfCtl::new().unwrap();
+    pf.try_add_anchor(OTHER_ANCHOR_NAME, pfctl::AnchorKind::Filter).unwrap();
+    let ipv4 = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+    let cleared_server = SocketAddr::new(ipv4, 1337);
+    let kept_server = SocketAddr::new(ipv4, 1339);
+
+    pf.add_rule(ANCHOR_NAME, &rule_builder(cleared_server)).unwrap();
+    pf.add_rule(OTHER_ANCHOR_NAME, &rule_builder(kept_server)).unwrap();
+    send_udp_packet(SocketAddr::new(ipv4, 1338), cleared_server);
+    send_udp_packet(SocketAddr::new(ipv4, 1340), kept_server);
+
+    let cleared_states = [
+        "ALL udp 127.0.0.1:1338 -> 127.0.0.1:1337       SINGLE:NO_TRAFFIC",
+        "ALL udp 127.0.0.1:1337 <- 127.0.0.1:1338       NO_TRAFFIC:SINGLE"
+    ];
+    let kept_states = [
+        "ALL udp 127.0.0.1:1340 -> 127.0.0.1:1339       SINGLE:NO_TRAFFIC",
+        "ALL udp 127.0.0.1:1339 <- 127.0.0.1:1340       NO_TRAFFIC:SINGLE"
+    ];
+    assert!(contains_subset(&pfcli::get_all_states(), &cleared_states));
+    assert!(contains_subset(&pfcli::get_all_states(), &kept_states));
+
+    let cleared = pf.clear_states(ANCHOR_NAME, pfctl::AnchorKind::Filter);
+
+    let states = pfcli::get_all_states();
+    pfcli::flush_rules(OTHER_ANCHOR_NAME, pfcli::FlushOptions::Rules);
+    pfcli::flush_rules(OTHER_ANCHOR_NAME, pfcli::FlushOptions::States);
+    pf.try_remove_anchor(OTHER_ANCHOR_NAME, pfctl::AnchorKind::Filter).unwrap();
+    assert_matches!(cleared, Ok(2));
+    assert!(not_contains_subset(&states, &cleared_states));
+    assert!(contains_subset(&states, &kept_states));
+});
+
+test!(kill_state_kills_only_that_flow {
+    let mut pf = pfctl::PfCtl::new().unwrap();
+    let ipv4 = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+    let killed_server = SocketAddr::new(ipv4, 1337);
+    let kept_server = SocketAddr::new(ipv4, 1339);
+
+    pf.add_rule(ANCHOR_NAME, &rule_builder(killed_server)).unwrap();
+    pf.add_rule(ANCHOR_NAME, &rule_builder(kept_server)).unwrap();
+    send_udp_packet(SocketAddr::new(ipv4, 1338), killed_server);
+    send_udp_packet(SocketAddr::new(ipv4, 1340), kept_server);
+
+    let killed = pf
+        .get_states()
+        .unwrap()
+        .into_iter()
+        .find(|state| state.remote_address().ok() == Some(killed_server))
+        .unwrap();
+    pf.kill_state(&killed).unwrap();
+
+    // On loopback the outbound and inbound states share the 4-tuple, so both go.
+    let states = pfcli::get_all_states();
+    assert!(not_contains_subset(&states, &[
+        "ALL udp 127.0.0.1:1338 -> 127.0.0.1:1337       SINGLE:NO_TRAFFIC",
+        "ALL udp 127.0.0.1:1337 <- 127.0.0.1:1338       NO_TRAFFIC:SINGLE"
+    ]));
+    assert!(contains_subset(&states, &[
+        "ALL udp 127.0.0.1:1340 -> 127.0.0.1:1339       SINGLE:NO_TRAFFIC",
+        "ALL udp 127.0.0.1:1339 <- 127.0.0.1:1340       NO_TRAFFIC:SINGLE"
+    ]));
+});
